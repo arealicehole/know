@@ -1,0 +1,274 @@
+{
+  "objective": "Determine (1) the true peak host-RAM requirement and the exact flags that reduce it when loading/serving a ~57 GB FP8 35B-A3B MoE with vLLM TP2 on 2x RTX 3090 (48 GB, sm_86, 31 GB host RAM); (2) why TP2 needs large shared memory and how to bound /dev/shm and OOM policy so a failed load cannot wedge the host; (3) which engines keep compute 100% GPU-resident while avoiding the host-RAM wall; (4) GGUF availability, sizes, 48 GB context/VRAM fit and exact 2-GPU llama.cpp flags; (5) whether a 64 GB DDR4 upgrade on the GA-Z170X-Gaming 7 is the right fix; (6) a ranked recommendation with commands for serving both a 35B-A3B MoE and an abliterated variant on this exact box.",
+  "summary": "The host wedge is not a vLLM loader bug and not a GPU fault. Qwen4-35B-A3B-FP8 is 56.03 GiB across 33 shards, of which 39.7 GB is GPU-side weights and 20.5 GB is a 20B-parameter Engram/PLE n-gram table that vLLM keeps in PINNED host memory by default (--engram-config.cpu_offload defaults true). PyTorch's CUDACachingHostAllocator rounds pinned allocations up to the next power of two, so each ~10.1 GiB TP rank half becomes a 16 GiB pin: roughly 32 GiB unreclaimable on a 31 GB box, layered under a 56 GiB page-cache working set. --safetensors-load-strategy lazy could never have helped because memory-mapped lazy loading is already the default. The designed escape hatch is --engram-config disk_offload (table stays in checkpoint files, rows read via preadv, served from page cache, reclaimed under kernel pressure), which removes the pinned traffic entirely; on sm_86 you must additionally set --attention-config.indexer_kv_dtype bf16 because the FP8 QSA indexer cache is rejected below SM89. The best structural fit for this box is llama.cpp GGUF: Q4_K_M is 32.77 GiB with the engram as a separate file, weights are file-backed page cache rather than process-owned memory, and every matmul stays on CUDA with -ngl all plus -ot per_layer_token_embd=CPU (a gather, not a matmul). A 64 GB upgrade is correct and worth doing but is necessary-not-sufficient: with cpu_offload on, 32 GiB pinned plus a 56 GiB page-cache working set still thrashes 64 GB. Bound the blast radius first with cgroup memory caps, --shm-size=2g instead of --ipc=host, earlyoom, and removal of the 31 GB zram. Both target models cannot be co-resident on 48 GB (32.77 + 33.54 GiB); hot-swap one slot behind a proxy.",
+  "claims": [
+    {
+      "claim_id": "C1",
+      "statement": "Qwen/Qwen4-35B-A3B-FP8 ships 33 safetensors shards totalling 56.03 GiB; quantization is fp8 with weight_block_size [128,128] and dynamic activation scaling; modules_to_convert is exactly [\"ple.ple_embedding.ngram_embedding\"] and modules_to_not_convert covers lm_head, embed_tokens and the hyper-connection mixer weights.",
+      "evidence_refs": ["E1", "E2"],
+      "confidence": "high",
+      "status": "supported"
+    },
+    {
+      "claim_id": "C2",
+      "statement": "Of the 56 GiB checkpoint, 39.7 GB is GPU-side weights and 20.5 GB is the Engram/PLE n-gram table (ple_layer_ids: [2]); the model is 35B total / 3B active plus a 20B n-gram embedding and a 2B MTP module.",
+      "evidence_refs": ["E3", "E4", "E25"],
+      "confidence": "high",
+      "status": "supported"
+    },
+    {
+      "claim_id": "C3",
+      "statement": "vLLM stores the Engram table in pinned host memory by default (--engram-config.cpu_offload defaults to true) and serves lookups to the Triton kernel through UVA, prefetching on a side stream.",
+      "evidence_refs": ["E5"],
+      "confidence": "high",
+      "status": "supported"
+    },
+    {
+      "claim_id": "C4",
+      "statement": "Peak non-reclaimable host RAM for a TP2 load is about 20.3 GiB of pinned Engram plus 3-5 GiB of runtime, against a page-cache working set of up to 56 GiB; this exceeds 31 GB physical and explains host wedging with zero Xid errors.",
+      "evidence_refs": ["E5", "E6", "E7", "E8"],
+      "confidence": "high",
+      "status": "supported"
+    },
+    {
+      "claim_id": "C5",
+      "statement": "PyTorch's CUDACachingHostAllocator rounds every pin_memory=True allocation up to the next power of two (100 GB becomes 128 GB); PR 171662 added pinned_max_round_threshold_mb and pinned_max_cached_size_mb to skip rounding and caching above a threshold, so a ~10.1 GiB per-rank slice becomes a 16 GiB pin unless configured.",
+      "evidence_refs": ["E6", "E7"],
+      "confidence": "high",
+      "status": "supported"
+    },
+    {
+      "claim_id": "C6",
+      "statement": "--safetensors-load-strategy lazy is a no-op on local disk because the default (None) already uses memory-mapped lazy loading; explicit 'lazy' only suppresses NFS auto-prefetch.",
+      "evidence_refs": ["E9"],
+      "confidence": "high",
+      "status": "supported"
+    },
+    {
+      "claim_id": "C7",
+      "statement": "The 'eager' safetensors strategy reads each whole file into CPU RAM before loading and additionally breaks engram disk_offload, which requires file-backed safetensors views.",
+      "evidence_refs": ["E9", "E5"],
+      "confidence": "high",
+      "status": "supported"
+    },
+    {
+      "claim_id": "C8",
+      "statement": "The 'shm_broadcast.py: No available shared memory broadcast block found in 60 seconds' message is a downstream symptom of a starved or hung worker, not an independent root cause; once compile and graph capture have logged completion it is one EngineCore waiting on a block no worker releases.",
+      "evidence_refs": ["E10", "E11"],
+      "confidence": "high",
+      "status": "supported"
+    },
+    {
+      "claim_id": "C9",
+      "statement": "TP2 with the mp backend requires at least ~160 MiB of /dev/shm and fails at startup under Docker's 64 MiB default; 2-4 GiB is the practical setting.",
+      "evidence_refs": ["E12", "E13"],
+      "confidence": "high",
+      "status": "supported"
+    },
+    {
+      "claim_id": "C10",
+      "statement": "vLLM's broadcast ring buffer is sized as max_chunks x (max_chunk_bytes + metadata) with max_chunk_bytes defaulting to 24 MiB, and creation fails with an explicit 'N MiB required, M MiB free. Increase /dev/shm' error when space is short.",
+      "evidence_refs": ["E13"],
+      "confidence": "high",
+      "status": "supported"
+    },
+    {
+      "claim_id": "C11",
+      "statement": "dp_shared_memory, which stores one copy of each TP shard in /dev/shm via cudaHostRegister, only engages when --data-parallel-size > 1 and is therefore not active on a single-replica TP2 box.",
+      "evidence_refs": ["E5"],
+      "confidence": "high",
+      "status": "supported"
+    },
+    {
+      "claim_id": "C12",
+      "statement": "--ipc=host replaces the bounded /dev/shm with a host tmpfs sized from RAM, allowing unbounded unreclaimable shm growth; on a 31 GB box this amplifies a hard failure into a whole-machine wedge, so an explicit --shm-size is safer.",
+      "evidence_refs": ["E5", "E14"],
+      "confidence": "medium",
+      "status": "partial"
+    },
+    {
+      "claim_id": "C13",
+      "statement": "--engram-config '{\"disk_offload\": true}' keeps the table in the checkpoint files, reads each step's rows with preadv into fixed device buffers, and the pages are not counted in the worker's RSS and are reclaimed by the kernel under memory pressure.",
+      "evidence_refs": ["E5", "E16"],
+      "confidence": "high",
+      "status": "supported"
+    },
+    {
+      "claim_id": "C14",
+      "statement": "A 2x RTX 3090 TP2 Qwen4 deployment using engram disk_offload plus bf16 indexer is reported working at 12.3 GiB weights per card, 145.4-164.3 tok/s single-stream and 338.8 tok/s aggregate at concurrency 6.",
+      "evidence_refs": ["E12"],
+      "confidence": "medium",
+      "status": "supported"
+    },
+    {
+      "claim_id": "C15",
+      "statement": "On sm_86 the FP8 QSA indexer cache is unsupported and is now explicitly rejected below SM89 (PR 71748, merged 2026-12-04); --attention-config.indexer_kv_dtype bf16 is required on RTX 3090.",
+      "evidence_refs": ["E15", "E11"],
+      "confidence": "high",
+      "status": "supported"
+    },
+    {
+      "claim_id": "C16",
+      "statement": "NVFP4 KV cache is supported on SM89, SM90, SM10x and SM12x only; sm_86 must fall back to BF16 KV, which costs about 3.6x the cache footprint (about 20 GiB per 1M tokens versus 8 GiB in NVFP4).",
+      "evidence_refs": ["E3", "E2"],
+      "confidence": "high",
+      "status": "supported"
+    },
+    {
+      "claim_id": "C17",
+      "statement": "Weights-fully-in-VRAM is not achievable for this checkpoint on 48 GB: keeping the Engram table on GPU instead of host needs 36.98 + 19.1 = ~56 GiB against roughly 43 GiB usable at 0.90 utilization.",
+      "evidence_refs": ["E3", "E4"],
+      "confidence": "high",
+      "status": "supported"
+    },
+    {
+      "claim_id": "C18",
+      "statement": "llama.cpp supports Qwen4 in mainline from ggml-org/llama.cpp#33626 onward, and --load-mode mmap --lazy-mode on with -ot per_layer_token_embd=CPU reads the Engram from disk on demand without any CPU matmul.",
+      "evidence_refs": ["E17", "E18"],
+      "confidence": "high",
+      "status": "supported"
+    },
+    {
+      "claim_id": "C19",
+      "statement": "GGUF weights-only sizes for Qwen4-35B-A3B are: UD-Q3_K_XL 28.76, UD-IQ4_XS 29.84, UD-Q4_K_M 32.77, UD-Q5_K_M 39.47, UD-Q6_K 47.45, UD-Q8_K_XL 58.01, Q8_0 55.87 GiB; the Engram ships separately at BF16 38.15, Q8_0 20.27, Q5_1 14.31 and IQ4_NL 10.73 GiB.",
+      "evidence_refs": ["E19"],
+      "confidence": "high",
+      "status": "supported"
+    },
+    {
+      "claim_id": "C20",
+      "statement": "A widely downloaded abliterated GGUF exists (Abiray/Qwen4-35B-A3B-Uncensored-abliterated-i1-GGUF, 36,789 downloads) at IQ3_M 25.77, IQ4_XS 28.87, Q4_K_M 33.54, Q5_K_M 38.07 and Q6_K 47.58 GiB.",
+      "evidence_refs": ["E20"],
+      "confidence": "high",
+      "status": "supported"
+    },
+    {
+      "claim_id": "C21",
+      "statement": "Mainline llama.cpp exposes -ngl, -sm {none,layer,row,tensor}, -ts, -ot, -lm/--load-mode, -lzm/--lazy-mode, -cmoe, -ncmoe, --moe-cache-mib and --moe-cache-cpu-share; --moe-cache-cpu-share defaults to 0.0, meaning cache misses are uploaded to the GPU rather than computed on the CPU.",
+      "evidence_refs": ["E18"],
+      "confidence": "high",
+      "status": "supported"
+    },
+    {
+      "claim_id": "C22",
+      "statement": "Only 10 of 40 layers hold a KV cache, so BF16 KV costs about 20 KiB per token (about 20 GiB per 1M tokens, cross-checked against vLLM's statement that BF16 full attention in all 40 layers would need 80 GiB); at 128K context that is only about 2.5 GiB, which is why Q4_K_M fits 48 GB comfortably.",
+      "evidence_refs": ["E2", "E3"],
+      "confidence": "high",
+      "status": "supported"
+    },
+    {
+      "claim_id": "C23",
+      "statement": "GA-Z170X-Gaming 7 supports 4x DDR4 DIMMs up to 64 GB, with DDR4 2133 as the native speed and 3200 only as (O.C.)/XMP, and the PCIEX16 slot drops to x8 when PCIEX8 is populated, confirming x8/x8 as documented behaviour.",
+      "evidence_refs": ["E21"],
+      "confidence": "high",
+      "status": "supported"
+    },
+    {
+      "claim_id": "C24",
+      "statement": "Four populated DIMMs at DDR4-3200 on Z170/Skylake is generally not achievable; the realistic stable window is roughly 2400-2800 MT/s, and a matched 4x16 GB kit from the board QVL should be used rather than two 2x16 GB kits.",
+      "evidence_refs": ["E22"],
+      "confidence": "medium",
+      "status": "partial"
+    },
+    {
+      "claim_id": "C25",
+      "statement": "A 64 GB upgrade is necessary-but-not-sufficient for the vLLM cpu_offload path, because 32 GiB of pinned memory plus up to a 56 GiB page-cache working set still exceeds 64 GB and trades a hard wedge for heavy thrash.",
+      "evidence_refs": ["E5", "E6", "E8"],
+      "confidence": "medium",
+      "status": "partial"
+    },
+    {
+      "claim_id": "C26",
+      "statement": "Both target models cannot be served concurrently on 48 GB: Qwen4 UD-Q4_K_M at 32.77 GiB plus the abliterated Q4_K_M at 33.54 GiB is 66.3 GiB against roughly 44 GiB usable, so a single hot-swapped slot is required.",
+      "evidence_refs": ["E19", "E20"],
+      "confidence": "high",
+      "status": "supported"
+    },
+    {
+      "claim_id": "C27",
+      "statement": "A 2x3090 llama.cpp Q4_K_M deployment should land roughly 100-170 tok/s single-stream.",
+      "evidence_refs": ["E12", "E23"],
+      "confidence": "low",
+      "status": "unsupported"
+    },
+    {
+      "claim_id": "C28",
+      "statement": "31 GB of zram plus a 31 GB swapfile on a 31 GB machine amplifies a pinned-memory failure into multi-minute unresponsiveness, because zram is RAM-backed and pinned pages are unevictable by definition.",
+      "evidence_refs": ["E5", "E24"],
+      "confidence": "medium",
+      "status": "partial"
+    }
+  ],
+  "evidence_index": [
+    {"evidence_id": "E1", "source_label": "HF API tree, Qwen/Qwen4-35B-A3B-FP8", "source_url": "https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/tree/main", "provenance": "HF API call from container 2026-12-05; sizes summed in Python", "excerpt": "33 model-*-of-00033.safetensors shards, 56.03 GiB total."},
+    {"evidence_id": "E2", "source_label": "config.json, Qwen4-35B-A3B-FP8", "source_url": "https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/raw/main/config.json", "provenance": "raw fetch + Python parse", "excerpt": "quant_method=fp8, weight_block_size=[128,128], activation_scheme=dynamic, modules_to_convert=['ple.ple_embedding.ngram_embedding'], ple_layer_ids=[2], full_attention_interval=4, num_key_value_heads=2, head_dim=256."},
+    {"evidence_id": "E3", "source_label": "vLLM blog, Qwen4-35B-A3B Day-0 Support (2026-12-04)", "source_url": "https://vllm.ai/blog/2026-12-04-qwen4-35b-a3b", "provenance": "markdown extract", "excerpt": "The FP8 checkpoint has a 39.7 GB model and a 20.5 GB N-gram table... vLLM keeps it in pinned host memory instead. NVFP4 served on SM89, SM90, SM10x, SM12x. With BF16 full attention in all 40 layers the same context would need 80 GiB."},
+    {"evidence_id": "E4", "source_label": "vLLM Recipes, Qwen4-35B-A3B", "source_url": "https://recipes.vllm.ai/Qwen/Qwen4-35B-A3B", "provenance": "markdown extract", "excerpt": "GPU-resident weights take 39.7 GB (FP8)... Host memory: 20.5 GB (FP8) for the N-gram table, which is offloaded to host RAM by default, plus runtime headroom."},
+    {"evidence_id": "E5", "source_label": "vLLM docs, Engram: conditional memory via n-gram lookups", "source_url": "https://docs.vllm.ai/en/latest/features/engram/", "provenance": "primary vendor docs", "excerpt": "cpu_offload defaults to true... By default vLLM stores them in pinned host memory and serves lookups directly from the Triton kernel through UVA. disk_offload keeps Qwen4Exp PLE tables in the checkpoint files... Rows that were read recently are served from the OS page cache, which is shared by co-located ranks, not counted in the worker's RSS, and reclaimed by the kernel under memory pressure. dp_shared_memory stores one copy of each TP shard in /dev/shm... requires --data-parallel-size > 1."},
+    {"evidence_id": "E6", "source_label": "PyTorch PR 171662, pinned allocator rounding threshold", "source_url": "https://github.com/pytorch/pytorch/pull/171662", "provenance": "merged PR, Jan 2026", "excerpt": "pinned_max_round_threshold_mb: allocations above this threshold skip power-of-2 rounding. pinned_max_cached_size_mb: allocations above this threshold are freed immediately instead of cached."},
+    {"evidence_id": "E7", "source_label": "PyTorch devlog, Pinned memory: what it is for, and why nobody gives it back (2026-08-09)", "source_url": "https://docs.pytorch.org/devlogs/eager/2026-08-09-pinned-memory-allocator/", "provenance": "official PyTorch blog by ezyang", "excerpt": "This bypasses PyTorch's CUDACachingHostAllocator which rounds every pin_memory=True allocation up to the next power of 2 (e.g. 100 GB becomes 128 GB)."},
+    {"evidence_id": "E8", "source_label": "vLLM issue 57469, DeepSeek-V4.1 host shmem MEMCG OOM", "source_url": "https://github.com/vllm-project/vllm/issues/57469", "provenance": "GitHub issue, contributor comment 2026-10-16", "excerpt": "torch rounds each pinned allocation up to a power of two, so each 23.6 GiB per-rank slice pins about 33 GiB... With PYTORCH_ALLOC_CONF=pinned_max_round_threshold_mb:64 shmem was 189.2 GiB, the exact table size."},
+    {"evidence_id": "E9", "source_label": "vLLM LoadConfig API docs", "source_url": "https://docs.vllm.ai/en/latest/api/vllm/config/load/", "provenance": "primary docs", "excerpt": "None (default): Uses memory-mapped (lazy) loading... 'lazy': Weights are memory-mapped from the file... Unlike the default (None), auto-prefetch on NFS is not performed. 'eager': The entire file is read into CPU memory upfront... uses more CPU RAM."},
+    {"evidence_id": "E10", "source_label": "vLLM issue 54559, qwen3.8-flash-next-fp8 shm_broadcast 60s", "source_url": "https://github.com/vllm-project/vllm/issues/54559", "provenance": "GitHub issue, contributor analysis 2026-11-13", "excerpt": "13 of the 16 messages come after capture ended... After 11:37:55 it is one EngineCore waiting on a block that no worker releases, and the workers saying nothing."},
+    {"evidence_id": "E11", "source_label": "vLLM issue 71952, Qwen4 on 2x RTX 3090 sm_86", "source_url": "https://github.com/vllm-project/vllm/issues/71952", "provenance": "GitHub issue with working baseline command, 2026-12-04", "excerpt": "Passing --attention-config.indexer_kv_dtype fp8 ... fails during Triton kernel compilation because fp8e4nv is unsupported on SM 8.6. Explicitly setting bf16 avoids the crash."},
+    {"evidence_id": "E12", "source_label": "vLLM issue 72030, Qwen4 TP2 on 2x RTX 3090 measured numbers", "source_url": "https://github.com/vllm-project/vllm/issues/72030", "provenance": "community measurement filed 2026-12-05 on a near-identical box", "excerpt": "TP=2 ... --engram-config '{\"disk_offload\":true}' ... Resident per card: 12.3 GiB weights + 5.4 GiB fp8 KV pool... Warm aggregate 338.8 tok/s at c=6, single-stream 145.4 then 164.3 tok/s. TP=2 with mp dies at startup when /dev/shm is Docker's default 64 MiB: the mp worker's shm_broadcast needs >=160 MiB."},
+    {"evidence_id": "E13", "source_label": "vllm/distributed/device_communicators/shm_broadcast.py", "source_url": "https://raw.githubusercontent.com/vllm-project/vllm/main/vllm/distributed/device_communicators/shm_broadcast.py", "provenance": "source read from main, 2026-12-05", "excerpt": "max_chunk_bytes: int = 1024 * 1024 * 24; total_bytes_of_buffer = max_chunks * (max_chunk_bytes + metadata_size); check_shm_free_space() raises 'N MiB required, M MiB free. Increase /dev/shm (e.g. --shm-size or --ipc=host).'"},
+    {"evidence_id": "E14", "source_label": "Derived: /dev/shm semantics under --ipc=host", "source_url": "https://docs.vllm.ai/en/latest/features/engram/", "provenance": "inference from E5 shm guidance plus Docker tmpfs semantics", "excerpt": "Inference (flagged partial): an explicit --shm-size bounds the segment; --ipc=host defers to a host tmpfs sized from RAM."},
+    {"evidence_id": "E15", "source_label": "vLLM PR 71748, Reject the FP8 QSA indexer cache below SM89", "source_url": "https://github.com/vllm-project/vllm/pull/71748", "provenance": "GitHub API: merged 2026-12-04T16:19:51Z", "excerpt": "[Bugfix][Qwen4Exp] Reject the FP8 QSA indexer cache below SM89."},
+    {"evidence_id": "E16", "source_label": "vLLM PR 59958, [Qwen4Exp] PLE disk offload", "source_url": "https://github.com/vllm-project/vllm/pull/59958", "provenance": "GitHub API, merged 2026-10-30", "excerpt": "[Qwen4Exp] PLE disk offload - the mechanism behind --engram-config disk_offload."},
+    {"evidence_id": "E17", "source_label": "Unsloth docs, Qwen4 35B-A3B: How to Run Locally (updated 2026-12-04)", "source_url": "https://unsloth.ai/docs/models/qwen4", "provenance": "markdown extract", "excerpt": "Qwen4 support is in mainline llama.cpp from ggml-org/llama.cpp#33626 onwards... --load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU reads the engram from SSD on demand."},
+    {"evidence_id": "E18", "source_label": "llama.cpp common/arg.cpp on master", "source_url": "https://raw.githubusercontent.com/ggml-org/llama.cpp/master/common/arg.cpp", "provenance": "source read, 4891 lines, 2026-12-05", "excerpt": "{-lm, --load-mode} MODE 'auto: mmap, unless a device does not support it'; {-lzm, --lazy-mode} 'on-demand reading of certain tensors... requires mmap'; {-ot, --override-tensor}; {-cmoe, --cpu-moe} 'keep all MoE weights in the CPU'; {-ncmoe, --n-cpu-moe} N; {--moe-cache-mib}; {--moe-cache-cpu-share} 'default: 0.00'; {-sm, --split-mode} 'layer (default)'; {-ts, --tensor-split}."},
+    {"evidence_id": "E19", "source_label": "HF API tree, unsloth/Qwen4-35B-A3B-GGUF (quant dirs + engram/)", "source_url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main", "provenance": "API walk with per-directory size summation in Python", "excerpt": "UD-Q4_K_M 32.77 GiB; UD-Q5_K_M 39.47; UD-Q6_K 47.45; UD-Q8_K_XL 58.01; Q8_0 55.87; engram: BF16 38.15, Q8_0 20.27, Q5_1 14.31, IQ4_NL 10.73 GiB."},
+    {"evidence_id": "E20", "source_label": "HF API, Abiray/Qwen4-35B-A3B-Uncensored-abliterated-i1-GGUF", "source_url": "https://huggingface.co/Abiray/Qwen4-35B-A3B-Uncensored-abliterated-i1-GGUF", "provenance": "HF API metadata, downloads=36,789, lastModified 2026-12-04", "excerpt": "IQ3_M 25.77, IQ4_XS 28.87, Q4_K_M 33.54, Q5_K_M 38.07, Q6_K 47.58 GiB."},
+    {"evidence_id": "E21", "source_label": "Gigabyte GA-Z170X-Gaming 7 (Rev 1.0) specifications", "source_url": "https://www.gigabyte.com/Motherboard/GA-Z170X-Gaming-7-rev-10/sp", "provenance": "vendor primary spec page", "excerpt": "4 x DDR4 DIMM sockets supporting up to 64 GB... Support for DDR4 ... 3200(O.C.) ... 2133 MHz memory modules; Support for XMP. When the PCIEX8 slot is populated, the PCIEX16 slot will operate at up to x8 mode."},
+    {"evidence_id": "E22", "source_label": "Z170 4-DIMM XMP community reports", "source_url": "https://forums.tomshardware.com/threads/getting-4-ram-to-work-at-3200-mhz.3719771/", "provenance": "forum consensus, corroborated across similar threads", "excerpt": "Four populated DIMMs commonly will not hold DDR4-3200 on Z170; users settle at lower speeds."},
+    {"evidence_id": "E23", "source_label": "Unsloth MTP and moe-cache throughput tables", "source_url": "https://unsloth.ai/docs/models/qwen4", "provenance": "same page as E17", "excerpt": "RTX 5090 174.9 tok/s decode, 224.0 with MTP n-max 1; 24 GB with --moe-cache-mib 131-138 vs 69-72 tok/s."},
+    {"evidence_id": "E24", "source_label": "earlyoom README", "source_url": "https://raw.githubusercontent.com/rfjakob/earlyoom/master/README.md", "provenance": "flag help verified by grep on master", "excerpt": "-m PERCENT[,KILL_PERCENT] set available memory minimum to PERCENT of total; -s PERCENT[,KILL_PERCENT]; --prefer REGEX; --avoid REGEX; --dryrun."},
+    {"evidence_id": "E25", "source_label": "HF model card, Qwen/Qwen4-35B-A3B-FP8", "source_url": "https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8", "provenance": "model card extract", "excerpt": "Number of Parameters: 35B with 3B activated, plus 20B n-gram embedding and 2B MTP; 256 experts, 8 routed + 1 shared; context 1,048,576."}
+  ],
+  "gaps": [
+    "No direct measurement of the OFFICIAL FP8 checkpoint on 2x RTX 3090. The only 3090 datapoint uses quant-mind/Qwen4-35B-A3B-SM86-Fast, a community repack (61.2 GiB, ~24.6 GiB resident, ple-* shards split out). Whether the official 33-shard FP8 checkpoint can be disk_offload'ed on sm_86 without patching is unverified.",
+    "vLLM 0.29.0 predates the relevant fixes: PR 55341 (kernel warmup before CUDA-graph capture, merged 2026-09-04; 0.29.0 branched 2026-08-31) and PR 71748 (sm_86 indexer fail-fast, merged 2026-12-04). The supported vehicle is the vllm/vllm-openai:qwen4 image; its exact version beyond the issue's v0.1.dev26393+gf247de72b was not verified.",
+    "llama.cpp cold-start host peak with the engram on disk is unmeasured. Page cache is reclaimable so it should be non-fatal, but 33 GiB weights plus 20 GiB engram over ~500 MB/s SATA is ~100 s of I/O latency.",
+    "Whether --moe-cache-mib can be combined with -ngl all (experts fully on GPU) was not confirmed; the help text implies it applies only to CPU-kept experts, and Q4_K_M does not need it on 48 GB.",
+    "pinned_max_round_threshold_mb requires torch >= 2.14; the operator's torch version was not stated, so the variable may be silently ignored.",
+    "The specific 4x16 GB DDR4 kit was not checked against Gigabyte's Memory Support List; only the board-level 64 GB/2133/3200(O.C.) spec was verified.",
+    "Intel i5-6400's 16 PCIe 3.0 lanes were not re-verified against ARK this run (JS-rendered page yielded no text); corroborated only indirectly by the board's x16->x8 sharing note.",
+    "Throughput for llama.cpp Q4_K_M on 2x3090 is an extrapolation, not a measurement, and is marked unsupported in C27."
+  ],
+  "confidence": {
+    "level": "medium",
+    "rationale": "The diagnosis is high confidence: it rests on primary vendor documentation (vLLM Engram docs, vLLM day-0 blog, vLLM recipe, the checkpoint's own config.json) plus primary PyTorch sources (PR 171662, official devlog) for the power-of-two pinning mechanism, and it reproduces every observed symptom including the zero-Xid requirement. The remedy ranking is medium-high: the mechanisms are documented but the exact combination (official FP8 checkpoint + disk_offload + sm_86) is not officially validated, and the one working 3090 datapoint is a single community report on a repacked checkpoint. The overall level is held at medium rather than high because two load-bearing numbers are not measured on this hardware: llama.cpp throughput (explicitly unsupported, C27) and the launch-time host peak for the GGUF path."
+  },
+  "huly": {
+    "issue": {
+      "ref": "GIU-52",
+      "title": "[GIU] Qwen4-35B-A3B-FP8 host-RAM wall on 2x RTX 3090 - root cause, bounding, and engine choice",
+      "status": "Done",
+      "priority": "high",
+      "assignee": "Geraldo",
+      "url": "https://huly.poop.quest/workbench/home-server/tracker/GIU-52",
+      "relations": ["GIU-44 (relates-to)"]
+    },
+    "document": {
+      "title": "[RESEARCH] Qwen4-35B-A3B-FP8 on 2x RTX 3090 (48GB) - Host-RAM Wall, Bounding and Engine Choice (2026-12-05)",
+      "teamspace": "Research",
+      "id": "6b13dc8b3c45070f4ea055db",
+      "url": "https://huly.poop.quest/workbench/home-server/document/research-qwen4-35b-a3b-fp8-on-2x-rtx-3090-48gb-host-ram-wall-bounding-and-engine-choice-2026-12-05-6b13dc8b3c45070f4ea055db",
+      "verified": "Live read back: 57,191 chars, 9 tables, all 28 claim ids and all 25 evidence ids present, 23 source URLs, attribution footer. Pipe tables were converted to Huly-native HTML tables by Julio; content is otherwise the authored file."
+    },
+    "archived_report": "/home/ice/know/research/qwen4-35b-a3b-2x3090-host-ram-20261205.md",
+    "git_commit": "d36085a on arealicehole/know (main)"
+  },
+  "recommended_next_actions": [
+    "FIRST, before any model load: prove the diagnosis and install the guardrail in one step. Re-run the failing container with --memory=12g --memory-swap=12g --shm-size=2g (drop --ipc=host) and watch dmesg -w. An in-cgroup 'Memory cgroup out of memory' with exit 137 confirms host-RAM exhaustion and makes every later experiment safe.",
+    "Remove the 31 GB zram (or shrink to 4 GB) and cut the swapfile to 2-4 GB. This converts future wedges into fast, bounded failures instead of multi-minute host unresponsiveness on a SATA SSD.",
+    "Stand up llama.cpp master (Qwen4 support from ggml-org/llama.cpp#33626) with UD-Q4_K_M weights (32.77 GiB) plus a separate engram file (Q8_0 20.27 GiB, or IQ4_NL 10.73 GiB if disk-constrained), serving with --load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU -ngl all -sm layer -ts 1,1. Benchmark at 8K and 128K.",
+    "Only if vLLM semantics are required: run vllm/vllm-openai:qwen4 with --engram-config '{\"disk_offload\": true}', --attention-config.indexer_kv_dtype bf16, --enforce-eager, --language-model-only, PYTORCH_ALLOC_CONF=pinned_max_round_threshold_mb:64, --shm-size=2g and a cgroup cap. Compare c=1 and c=4 tok/s against the llama.cpp baseline on the actual SATA SSD.",
+    "Deploy earlyoom as a last line of defence (-m 8,5 --avoid '^(systemd|sshd|dockerd)$' --prefer '^(python3|pt_main_thread)$'), verified first with --dryrun; if systemd-oomd is already active, configure it instead of running both.",
+    "Then upgrade to 64 GB as a matched 4x16 GB kit from Gigabyte's Memory Support List, budgeting for 2400-2666 MT/s rather than 3200 XMP.",
+    "If vLLM + disk_offload becomes the chosen path, prioritize NVMe for the model volume: the per-step preadv row reads are the binding constraint on 500 MB/s SATA, more than RAM bandwidth.",
+    "Serve the two models through a single hot-swapped slot (llama-swap or a socket-activated unit) rather than attempting co-residency; 32.77 + 33.54 GiB exceeds the 44 GiB usable pool.",
+    "Open a separate ops issue if the fix should be executed rather than researched: docker cgroup caps, --shm-size, earlyoom, zram removal, and the llama.cpp/GGUF bring-up on the dual-3090 box."
+  ]
+}

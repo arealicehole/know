@@ -7,6 +7,8 @@
 **Prior locked edition:** 3.0.2 (`SEO_BIBLE_3.0.2.md` — locked November 26, 2026)  
 **Status:** **TENTATIVE DRAFT — PENDING FRANK APPROVAL.** Until locked, `SEO_BIBLE_3.0.2.md` remains the active ops ruler. Additive only on 3.0.2 (no section deletions; no AVP commercial pricing or placement guarantees).
 
+> **SUPERSEDED 2026-12-08** — locked edition is `SEO_BIBLE_3.1.md`.
+
 
 ### Changelog
 | Date | Ver | Change |

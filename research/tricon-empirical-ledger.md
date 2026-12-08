@@ -2,7 +2,7 @@
 
 **Purpose:** Durable internal archive of TriCon client specimens, citation batteries, ablations, and repo audit trails peeled out of `SEO_BIBLE_3.1_DRAFT.md` so the Bible itself stays pure, client-safe, agency-portable doctrine.  
 **Last updated:** 2026-12-08  
-**Doctrine home:** `/home/ice/know/SEO_BIBLE_3.1_DRAFT.md` (active locked ruler remains `SEO_BIBLE_3.0.2.md` until Frank locks 3.1)  
+**Doctrine home:** `/home/ice/know/SEO_BIBLE_3.1.md` (locked 2026-12-08)  
 **Commercial AVP rate cards / SOW:** Stay outside both this ledger and the Bible (Dick Jones AVP artifacts only).
 
 ---

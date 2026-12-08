@@ -8,6 +8,8 @@
 **Status:** **TENTATIVE DRAFT — PENDING APPROVAL.** Until locked, `SEO_BIBLE_3.0.2.md` remains the active ops ruler.  
 **Scope:** Pure, client-safe, agency-portable operational doctrine. Internal client specimens, citation scorecards, and private repo logs have been moved to the separate internal companion ledger (`research/tricon-empirical-ledger.md`). No commercial pricing / rate cards / placement guarantees appear in this document.
 
+> **SUPERSEDED 2026-12-08** — locked edition is `SEO_BIBLE_3.1.md`.
+
 ### Changelog
 | Date | Ver | Change |
 |------|-----|--------|

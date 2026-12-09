@@ -32,9 +32,10 @@
 - **Product/Offer `validFrom` fix (2026-11-16, PR #20):** Fixed GSC non-critical missing `validFrom` after `priceValidUntil` was set on fixed-SKU Product Offers. Custom quote lines (e.g., `custom-banners` with `pricing: []`) kept in Branch B (Service/quote, no fake Product price).
 - **Brave index probe (2026-11-26):** Present in `site:printjunkieaz.com` on Brave Search.
 - **Brave submit-url sweep (2026-12-08):** All 48 sitemap URLs submitted via search.brave.com/submit-url (home, contact, order hub, 24 service landings, 12 city landings, 8 order routes). P11 hints — re-fetch, not guarantees.
-- **aggregateRating shipped (2026-12-08, PR #32):** Real 5.0 / 5 reviews on LocalBusiness schema (Frank confirmed GBP). Closes the last code-side identity-axis gap; `streetAddress` intentionally still omitted (pickup by appointment).
-- **GMC free-listings feed (2026-12-08, PR #31):** `/api/product-feed-gmc` TSV, 37 purchasable tiers; quote-only + installation-labor rows excluded per Google product-data spec.
+- **aggregateRating shipped (2026-12-09, PR #32 merged + live):** Real 5.0 / 5 reviews on LocalBusiness schema (Frank confirmed GBP). Closes the last code-side identity-axis gap; `streetAddress` intentionally still omitted (pickup by appointment).
+- **GMC free-listings feed (2026-12-09, PR #31 merged + live):** `/api/product-feed-gmc` TSV, 37 purchasable tiers; quote-only + installation-labor rows excluded per Google product-data spec.
 - **Account status (Frank, 2026-12-08):** GSC verified; Yelp claimed + good; Bing Places done (awaiting GBP migration); Apple Business Connect pending; OpenAI Business Hub identity verification in progress.
+- **GSC Generative AI Performance baseline (2026-12-08, last 3 months):** 5 clicks / 194 impressions / 2.58% CTR. Impressions on 69/91 days — consistent but tiny. Top pages: home (65i), custom-shirts-phoenix (51i), business-cards-phoenix (33i), dtf-transfers-phoenix (1i/100% CTR). US 173i, non-US 21i noise. Desktop 120i / Mobile 74i. This is the §11 slot-15 telemetry plane — P12 confirmed: AI features are *showing* PJ but not *clicking* it. The machine stack is getting seen; discovery is won on place-authority, not schema.
 - **Discovery miss autopsy (`t_f1118fbb`):** Won machine/offer parsing when retrieved, but lost default P1/P2/P7 discovery slots to chains/locals with street-level NAP, `aggregateRating`, directory/Yelp density, and dedicated geo-intent URLs.
 
 ### Maza Halal Food (`mazahalalfood.com`)
